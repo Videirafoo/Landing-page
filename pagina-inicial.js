@@ -11,7 +11,8 @@ function getContacts() {
   }
 
   try {
-    return JSON.parse(saved);
+    const parsed = JSON.parse(saved);
+    return Array.isArray(parsed) ? parsed : [];
   } catch {
     return [];
   }
@@ -24,7 +25,7 @@ function updateCount() {
     : `Contatos registrados neste navegador: ${total}`;
 }
 
-form.addEventListener("submit", function (event) {
+if (form) form.addEventListener("submit", function (event) {
   event.preventDefault();
 
   const contact = {
@@ -38,12 +39,12 @@ form.addEventListener("submit", function (event) {
   contacts.push(contact);
   localStorage.setItem(STORAGE_KEY, JSON.stringify(contacts));
 
-  statusText.textContent = "Contato registrado com sucesso.";
+  statusText.textContent = "Demonstração: nada foi enviado. O contato fica só neste navegador.";
   form.reset();
   updateCount();
 });
 
-updateCount();
+if (countText) updateCount();
 const botaoMenu=document.querySelector(".nav-toggle");
 const navegacao=document.querySelector(".main-nav");
 if(botaoMenu&&navegacao){

@@ -19,6 +19,7 @@ PORTA = int(os.environ.get('PORT', '3000'))
 TRAVA = threading.RLock()
 SESSOES = {}
 FALHAS = {}
+CADASTROS = {}
 CONTA_PADRAO = {
     'id': 'base-admin',
     'escolaId': 'base-academico',
@@ -49,7 +50,17 @@ def agora():
 
 
 def ler():
-    return json.loads(BANCO.read_text(encoding='utf-8'))
+    banco = json.loads(BANCO.read_text(encoding='utf-8'))
+    if not isinstance(banco, dict):
+        raise ValueError('Banco inválido')
+    banco.setdefault('escolas', [])
+    banco.setdefault('usuarios', [])
+    banco.setdefault('dados', {})
+    for escola in banco['escolas']:
+        dados = banco['dados'].setdefault(escola['id'], {})
+        for tabela in CAMPOS:
+            dados.setdefault(tabela, [])
+    return banco
 
 
 def salvar(banco):
@@ -94,6 +105,19 @@ def conferir(senha, salvo):
 
 def ficha(usuario):
     return {k: usuario[k] for k in ('id', 'nome', 'matricula', 'perfil')}
+
+
+def eh_conta_padrao(usuario):
+    return usuario.get('id') == CONTA_PADRAO['id'] or (
+        usuario.get('matricula') == CONTA_PADRAO['matricula']
+        and usuario.get('escolaId') == CONTA_PADRAO['escolaId']
+    )
+
+
+def derrubar_sessoes(usuario_id, manter_token=None):
+    for token, sessao in list(SESSOES.items()):
+        if sessao['usuarioId'] == usuario_id and token != manter_token:
+            SESSOES.pop(token, None)
 
 
 def padrao_escola():
@@ -173,7 +197,8 @@ class Servidor(BaseHTTPRequestHandler):
         if not sessao or sessao['expira'] < time.time():
             raise ApiErro(401, 'Entre com sua matrícula e senha.')
         usuario = next((u for u in banco['usuarios'] if u['id'] == sessao['usuarioId']), None)
-        if not usuario:
+        if not usuario or usuario.get('ativo') is False:
+            SESSOES.pop(self.token(), None)
             raise ApiErro(401, 'Usuário não autorizado.')
         return usuario
 
@@ -220,7 +245,15 @@ class Servidor(BaseHTTPRequestHandler):
             return self.enviar(200, {'configurado': bool(banco['escolas'])})
 
         if rota in ('/api/configurar', '/api/cadastrar') and metodo == 'POST':
+            agora_ts = time.time()
+            recentes = [t for t in CADASTROS.get(self.client_address[0], []) if agora_ts - t < 3600]
+            if len(recentes) >= 5:
+                raise ApiErro(429, 'Muitos cadastros recentes. Aguarde uma hora.')
+            CADASTROS[self.client_address[0]] = recentes + [agora_ts]
             dados = self.corpo()
+            convite = os.environ.get('BASE_CODIGO_CONVITE')
+            if convite and dados.get('convite') != convite:
+                raise ApiErro(403, 'Cadastro apenas com código de convite.')
             nome_escola = exigir(dados.get('escola'), 'nome da escola', 2, 120)
             nome = exigir(dados.get('nome'), 'nome do administrador', 2)
             login = matricula(dados.get('matricula'))
@@ -245,7 +278,7 @@ class Servidor(BaseHTTPRequestHandler):
             if bloqueio['ate'] > time.time():
                 raise ApiErro(429, 'Muitas tentativas. Aguarde um minuto.')
             usuario = next((u for u in banco['usuarios'] if u['matricula'] == login), None)
-            if not usuario or not isinstance(senha, str) or not conferir(senha, usuario['hash']):
+            if not usuario or usuario.get('ativo') is False or not isinstance(senha, str) or not conferir(senha, usuario['hash']):
                 total = bloqueio['contagem'] + 1
                 FALHAS[chave] = {'contagem': total, 'ate': time.time() + 60 if total >= 5 else 0}
                 raise ApiErro(401, 'Matrícula ou senha incorretas.')
@@ -291,6 +324,36 @@ class Servidor(BaseHTTPRequestHandler):
                 salvar(banco)
                 return self.enviar(201, ficha(novo))
 
+        if rota.startswith('/api/usuarios/'):
+            alvo_id = rota.split('/')[3]
+            alvo = next((u for u in banco['usuarios'] if u['id'] == alvo_id and u['escolaId'] == escola['id']), None)
+            if not alvo:
+                raise ApiErro(404, 'Usuário não encontrado nesta escola.')
+            if rota.endswith('/senha') and metodo == 'PUT':
+                if usuario['perfil'] != 'Administrador' and usuario['id'] != alvo['id']:
+                    raise ApiErro(403, 'Sem permissão para trocar esta senha.')
+                dados = self.corpo()
+                if usuario['id'] == alvo['id'] and 'senhaAtual' in dados:
+                    senha_atual = dados.get('senhaAtual')
+                    if not isinstance(senha_atual, str) or not conferir(senha_atual, alvo['hash']):
+                        raise ApiErro(403, 'Senha atual incorreta.')
+                alvo['hash'] = criar_hash(senha_valida(dados.get('senha')))
+                # Trocar a senha derruba as outras sessões do usuário; na
+                # troca feita pelo próprio usuário, só a sessão atual fica.
+                manter = self.token() if usuario['id'] == alvo['id'] else None
+                derrubar_sessoes(alvo['id'], manter_token=manter)
+                salvar(banco)
+                return self.enviar(200, {'ok': True})
+            if metodo == 'DELETE':
+                if usuario['perfil'] != 'Administrador':
+                    raise ApiErro(403, 'Somente administradores podem desativar usuários.')
+                if alvo['id'] == usuario['id']:
+                    raise ApiErro(400, 'Você não pode desativar a si mesmo.')
+                alvo['ativo'] = False
+                derrubar_sessoes(alvo['id'])
+                salvar(banco)
+                return self.enviar(200, {'ok': True})
+
         pedacos = rota.split('/')
         if len(pedacos) >= 3 and pedacos[1] == 'api' and pedacos[2] in CAMPOS:
             tabela = pedacos[2]
@@ -331,6 +394,8 @@ class Servidor(BaseHTTPRequestHandler):
                 salvar(banco)
                 return self.enviar(201, item)
             if metodo == 'DELETE' and len(pedacos) == 4:
+                if usuario['perfil'] != 'Administrador':
+                    raise ApiErro(403, 'Somente administradores podem excluir registros.')
                 id = pedacos[3]
                 atual = next((i for i in itens if i['id'] == id), None)
                 if not atual:
@@ -416,14 +481,30 @@ def iniciar():
     BANCO.parent.mkdir(parents=True, exist_ok=True)
     with TRAVA:
         banco = ler() if BANCO.exists() else {'escolas': [], 'usuarios': [], 'dados': {}}
-        if not any(u['matricula'] == CONTA_PADRAO['matricula'] for u in banco['usuarios']):
-            escola_id = CONTA_PADRAO['escolaId']
-            if not any(e['id'] == escola_id for e in banco['escolas']):
-                banco['escolas'].append({'id': escola_id, 'nome': 'B.A.S.E. — Ambiente Acadêmico', 'criadoEm': agora()})
-            banco['usuarios'].append(CONTA_PADRAO.copy())
-            banco['dados'].setdefault(escola_id, padrao_escola())
-            salvar(banco)
-        elif not BANCO.exists():
+        alterou = False
+        if os.environ.get('BASE_CONTA_PADRAO') == '1':
+            existentes = [u for u in banco['usuarios'] if eh_conta_padrao(u)]
+            if existentes:
+                for usuario in existentes:
+                    if usuario.get('ativo') is False:
+                        usuario['ativo'] = True
+                        alterou = True
+            else:
+                escola_id = CONTA_PADRAO['escolaId']
+                if not any(e['id'] == escola_id for e in banco['escolas']):
+                    banco['escolas'].append({'id': escola_id, 'nome': 'B.A.S.E. — Ambiente Acadêmico', 'criadoEm': agora()})
+                banco['usuarios'].append(CONTA_PADRAO.copy())
+                banco['dados'].setdefault(escola_id, padrao_escola())
+                alterou = True
+        else:
+            # Sem BASE_CONTA_PADRAO=1, a conta padrão não pode continuar
+            # ativa só porque já estava gravada no banco de uma versão
+            # anterior: desativa qualquer cópia dela já existente.
+            for usuario in banco['usuarios']:
+                if eh_conta_padrao(usuario) and usuario.get('ativo') is not False:
+                    usuario['ativo'] = False
+                    alterou = True
+        if alterou or not BANCO.exists():
             salvar(banco)
     servidor = ThreadingHTTPServer(('127.0.0.1', PORTA), Servidor)
     print(f'B.A.S.E. multi-escola: http://127.0.0.1:{PORTA}')
